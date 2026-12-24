@@ -44,11 +44,14 @@ __version__ = "1.4.0"
 
 logger = logging.getLogger(__name__)
 
-# Known non-PATH install locations, most specific first. The Node 24 wrapper exists
-# because context-mode v2 refuses to run on Node < 24.15 (Hermes bundles Node 22).
+# Known non-PATH install locations, most specific first. Hermes ships a managed Node (pm store,
+# ~/.hermes/tools/node-*) that already satisfies context-mode v2's Node >= 24.15 floor, so the
+# package belongs there rather than in a second Node installation.
 _BINARY_CANDIDATES = (
-    "~/.local/bin/context-mode-node24",
-    "~/.hermes/node/bin/context-mode",
+    "~/.local/bin/context-mode",
+    # Hermes's own managed Node store is versioned (node-26.15.1-linux-x64), so this is a glob:
+    # context-mode installed under the Node Hermes already ships, newest first.
+    "~/.hermes/tools/node-*/bin/context-mode",
 )
 
 
@@ -57,10 +60,12 @@ def _find_binary() -> Optional[str]:
     found = shutil.which("context-mode")
     if found:
         return found
+    import glob  # local: candidates are globs only for the versioned store path
+
     for candidate in _BINARY_CANDIDATES:
-        path = os.path.expanduser(candidate)
-        if os.path.exists(path):
-            return path
+        for path in sorted(glob.glob(os.path.expanduser(candidate)), reverse=True):
+            if os.path.exists(path):
+                return path
     return None
 
 
