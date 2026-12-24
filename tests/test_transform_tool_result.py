@@ -97,3 +97,55 @@ def test_plain_string_result_returns_plain_string():
             tool_name="terminal", args={}, result=BIG, session_id="s1",
         )
         assert out == cut
+
+
+# ─── the shell fallback in the cut text must use the Node that owns the install ───
+
+def _fake_prefix(tmp_path):
+    prefix = tmp_path / "node24"
+    (prefix / "bin").mkdir(parents=True)
+    (prefix / "bin" / "node").write_text("#!/bin/sh\n")
+    script = prefix / "lib" / "node_modules" / "context-mode" / "search.mjs"
+    script.parent.mkdir(parents=True)
+    script.write_text("")
+    return prefix, script
+
+
+def test_fallback_node_is_pinned_to_the_installs_own_node(tmp_path):
+    prefix, script = _fake_prefix(tmp_path)
+    text = f"Cut, 20000 B. Or run: node '{script}' s1 'q' '/home/ai'"
+    out = context_mode_hermes._fix_fallback_node(text)
+    assert f"'{prefix / 'bin' / 'node'}' '{script}'" in out
+    assert "Or run: node '" not in out
+
+
+def test_fallback_left_alone_when_that_node_is_missing(tmp_path):
+    script = tmp_path / "lib" / "node_modules" / "context-mode" / "search.mjs"
+    script.parent.mkdir(parents=True)
+    script.write_text("")
+    text = f"Or run: node '{script}' s1 'q' '/home/ai'"
+    assert context_mode_hermes._fix_fallback_node(text) == text
+
+
+def test_fallback_only_rewrites_a_bare_node_call():
+    # an already-qualified interpreter, or a script outside a node_modules prefix, is left as-is
+    text = "/usr/bin/node '/opt/x/search.mjs' s1 'q' && node '/opt/y/lib/search.mjs' s2"
+    assert context_mode_hermes._fix_fallback_node(text) == text
+
+
+def test_cut_reaches_the_model_with_a_runnable_fallback(tmp_path):
+    prefix, script = _fake_prefix(tmp_path)
+    raw_cut = (
+        "Cut, 20000 B. Call mcp__plugin_context-mode_context-mode__ctx_search({queries:[\"\"]}) "
+        f"Or run: node '{script}' s1 '' '/home/ai'"
+    )
+    with patch("context_mode_hermes._resolve_context_mode_binary", return_value="/fake/context-mode"), \
+         patch("subprocess.run", return_value=_hook_reply(raw_cut)):
+        out = context_mode_hermes._transform_tool_result(
+            tool_name="terminal", args={"command": "seq 1 850"}, result=json.dumps({"output": BIG}),
+            session_id="s1",
+        )
+    output = json.loads(out)["output"]
+    assert f"'{prefix / 'bin' / 'node'}' '{script}'" in output
+    assert "ctx_search(" in output and "mcp__plugin_context-mode" not in output
+

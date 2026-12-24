@@ -340,6 +340,28 @@ def _remap_tool_names(text: str) -> str:
     return _CC_MCP_PREFIX.sub(r"\1", text)
 
 
+# context-mode's cut text also offers a shell fallback (`Or run: node '<path>/search.mjs' ...`).
+# On a host where the Node that owns that install is not the bare `node` on PATH — required when
+# context-mode v2 runs on a private Node prefix because v2 needs Node >= 24.15 — that fallback
+# dies with "Context Mode needs Node 24.15.0 or newer". The install path names its own Node, so
+# spell it out instead of trusting PATH.
+_NODE_FALLBACK = re.compile(r"(?<![\w/.-])node ('([^']*search\.mjs)')")
+
+
+def _fix_fallback_node(text: str) -> str:
+    def resolve(match: "re.Match[str]") -> str:
+        quoted, path = match.group(1), match.group(2)
+        marker = "/lib/node_modules/"
+        if marker not in path:
+            return match.group(0)
+        node = path.split(marker, 1)[0] + "/bin/node"
+        if not os.path.isfile(node):
+            return match.group(0)
+        return f"'{node}' {quoted}"
+
+    return _NODE_FALLBACK.sub(resolve, text)
+
+
 # Hermes tool name -> the Claude Code name context-mode's claude-code adapter expects.
 _CC_TOOL_MAP = {
     "terminal": "Bash",
@@ -572,7 +594,7 @@ def _transform_tool_result(
     if not isinstance(cut, str) or cut == response["stdout"]:
         return None
     # The binary speaks Claude Code tool names; this model speaks Hermes names.
-    cut = _remap_tool_names(cut)
+    cut = _fix_fallback_node(_remap_tool_names(cut))
 
     merged: Any = result
     if isinstance(result, str):
