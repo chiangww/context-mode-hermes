@@ -6,11 +6,23 @@ Intercepts terminal and webfetch tool calls, forwards them to the context-mode
 binary's pretooluse hook, and maps the binary's decision to Hermes format.
 
 Hooks:
-  pre_tool_call   — Forwards tool calls to binary for routing decisions.
-  post_tool_call  — Observational: reads markers, forwards events to SessionDB.
-  pre_llm_call    — Injects routing rules on first turn; handles /compact snapshot.
-  on_session_end  — Cleans up session marker files.
-  on_session_reset — Cleans up session marker files.
+  pre_tool_call         — Forwards tool calls to binary for routing decisions.
+  transform_tool_result — Applies context-mode v2's PostToolUse output cut (the
+                          main byte-saving path in v2: the raw result is replaced
+                          by a one-line pointer + ctx_search hint).
+  post_tool_call        — Observational: reads markers, forwards events to SessionDB.
+  pre_llm_call          — Injects routing rules on first turn; handles /compact snapshot.
+  on_session_end        — Cleans up session marker files.
+  on_session_reset      — Cleans up session marker files.
+
+context-mode v2 contract (differs from v1, which this plugin was written for):
+  - hook calls take `hook --agent <id>` and read the event from the payload's
+    `hook_event_name` (the old `hook <platform> <event>` form still routes, but
+    it DROPS the event argument — the payload field is the only thing that works).
+  - the session id env var is CLAUDE_CODE_SESSION_ID (v1 used CLAUDE_SESSION_ID).
+  - PreToolUse only denies on user-defined ask/deny rules; v1's built-in
+    curl/build/WebFetch interception no longer exists.
+  - the byte savings come from PostToolUse `updatedToolOutput`.
 
 The plugin auto-registers via the hermes_agent.plugins entry point.
 """
@@ -26,18 +38,51 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Optional
+from typing import Any, Optional
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 
 logger = logging.getLogger(__name__)
 
-_CONTEXT_MODE_STORAGE_ROOT = os.path.expanduser("~/.local/share/hermes-context-mode")
+# Known non-PATH install locations, most specific first. The Node 24 wrapper exists
+# because context-mode v2 refuses to run on Node < 24.15 (Hermes bundles Node 22).
+_BINARY_CANDIDATES = (
+    "~/.local/bin/context-mode-node24",
+    "~/.hermes/node/bin/context-mode",
+)
 
-def _context_mode_env() -> dict[str, str]:
-    """Return subprocess environment with storage outside retired client paths."""
+
+def _find_binary() -> Optional[str]:
+    """Return the context-mode binary path (PATH first, then known locations), or None."""
+    found = shutil.which("context-mode")
+    if found:
+        return found
+    for candidate in _BINARY_CANDIDATES:
+        path = os.path.expanduser(candidate)
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _hook_argv() -> list[str]:
+    """argv for one hook call: the event comes from the payload's hook_event_name."""
+    return [_resolve_context_mode_binary(), "hook", "--agent", "claude-code"]
+
+
+def _context_mode_env(session_id: str = "") -> dict[str, str]:
+    """Return the subprocess environment for context-mode hook calls.
+
+    No storage-root override on purpose: context-mode v2 reads CONTEXT_MODE_DATA_DIR
+    (v1 read CONTEXT_MODE_DIR), and Hermes starts the MCP server without any such
+    variable. Pinning one here would split the index in two — hooks writing one
+    database while ctx_index/ctx_search (MCP) read another. Both sides now share
+    the v2 default (~/.context-mode).
+    """
     env = dict(os.environ)
-    env.setdefault("CONTEXT_MODE_DIR", _CONTEXT_MODE_STORAGE_ROOT)
+    if session_id:
+        env["CLAUDE_CODE_SESSION_ID"] = session_id  # v2
+        env["CLAUDE_SESSION_ID"] = session_id       # v1, kept for old binaries
+        env["CLAUDE_PROJECT_DIR"] = os.getcwd()
     return env
 
 _ctx_available: Optional[bool] = None
@@ -46,14 +91,8 @@ _mcp_ready: Optional[bool] = None
 # ─── Availability checks ───────────────────────────────────────────────────────
 
 def _resolve_context_mode_binary() -> str:
-    """Return the path to the context-mode binary, checking PATH then known location."""
-    binary = shutil.which("context-mode")
-    if binary:
-        return binary
-    known = os.path.expanduser("~/.hermes/node/bin/context-mode")
-    if os.path.exists(known):
-        return known
-    return "context-mode"  # fallback — will fail loudly if truly missing
+    """Return the path to the context-mode binary, checking PATH then known locations."""
+    return _find_binary() or "context-mode"  # fallback — will fail loudly if truly missing
 
 
 def _check_context_mode() -> bool:
@@ -61,20 +100,9 @@ def _check_context_mode() -> bool:
     global _ctx_available
     if _ctx_available is not None:
         return _ctx_available
-    
-    # Check PATH first
-    if shutil.which("context-mode") is not None:
-        _ctx_available = True
-        return True
-    
-    # Fallback to known install location
-    known_path = os.path.expanduser("~/.hermes/node/bin/context-mode")
-    if os.path.exists(known_path):
-        _ctx_available = True
-        return True
-    
-    _ctx_available = False
-    return False
+
+    _ctx_available = _find_binary() is not None
+    return _ctx_available
 
 
 def _check_mcp_ready() -> bool:
@@ -94,17 +122,21 @@ def _check_mcp_ready() -> bool:
             '{"protocolVersion":"2024-11-05","capabilities":{},'
             '"clientInfo":{"name":"hermes-probe","version":"1.0"}}}'
             "\n"
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
             '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
         )
         result = subprocess.run(
-            [binary],
+            [_resolve_context_mode_binary()],
             input=handshake,
             capture_output=True,
             text=True,
             env=_context_mode_env(),
             timeout=5,
         )
-        _mcp_ready = '"tools"' in result.stdout and result.returncode == 0
+        # context-mode v2 answers the handshake and then exits 1 on stdin EOF
+        # (silently, no stderr), so the return code cannot be part of the test —
+        # v1 exited 0. Presence of a tools list is the signal.
+        _mcp_ready = '"tools"' in result.stdout
     except Exception as exc:
         logger.debug("[context-mode] MCP readiness probe failed: %s", exc)
         _mcp_ready = False
@@ -202,28 +234,30 @@ ROUTING_BLOCK = """<context_window_protection>
   <tool_selection_hierarchy>
     0. MEMORY: ctx_search(sort: "timeline")
        - On resume or compaction, query prior decisions, errors, plans, user prompts before asking the user — auto-captured session memory is searchable.
-    1. GATHER: ctx_batch_execute(commands, queries)
+       - After a compaction or a restart, call ctx_resume({}) first: it returns the last task, the files changed, the open errors and the search terms for ctx_search.
+    1. GATHER: ctx_batch(commands, queries)
        - Primary research tool. Runs commands in parallel, auto-indexes each output, and (when queries are passed) returns matching sections in the same round trip — no follow-up search call.
-       - Each command: {label: "section header", command: "shell command"}; the label becomes the FTS5 chunk title — descriptive labels improve search.
-       - Use concurrency: 4-8 for I/O-bound work (network calls, API queries).
-       - Keep concurrency: 1 for CPU-bound (npm test, build, lint) or shared-state commands.
+       - commands and queries are both arrays of plain strings; both are required. There is no label/concurrency field in v2 — pass more commands instead.
+       - Batch every related question into one queries array; the ranking pipeline runs per-query and the round-trip cost is paid once.
     2. FOLLOW-UP: ctx_search(queries: ["q1", "q2", ...])
        - Multiple related questions about anything already indexed (your captures + session memory). Batch every question in one array; the ranking pipeline runs per-query and the round-trip cost is paid once.
-    3. PROCESSING: ctx_execute(language, code) | ctx_execute_file(path, language, code)
+    3. PROCESSING: ctx_execute(language, code) | ctx_execute(language, code, file: path)
        - Derive answers FROM data: filter, count, aggregate, parse, transform. Only what you console.log() enters your conversation; the raw bytes stay in the sandbox.
-    4. WEB: ctx_fetch_and_index(url, source) then ctx_search(queries)
-       - Raw HTML never enters context. 24h TTL cache.
+       - With `file`, the code gets the file's bytes in the CTX_FILE environment variable — that is how a large file is analysed without loading it into the conversation.
+       - language is one of: shell, powershell, javascript, typescript, python.
+    4. WEB: ctx_index(url) then ctx_search(queries)
+       - Raw HTML never enters context. Results stay indexed for ctx_search.
   </tool_selection_hierarchy>
 
   <when_not_to_use>
-    - You intend to PROCESS the output (filter, count, parse, aggregate) → use ctx_batch_execute or ctx_execute. Bash stays correct when you intend to OBSERVE a short fixed output (git status on a clean tree, whoami, pwd) or when you are mutating state (git, mkdir, rm, mv, navigation).
-    - You want to analyze, summarize, or extract from a file → use ctx_execute_file. Read stays correct when you intend to Edit the file (Edit needs the exact bytes in your conversation to match against).
-    - WebFetch → use ctx_fetch_and_index; full network access, results indexed for ctx_search, raw page bytes never enter your conversation.
-    - ctx_execute and ctx_execute_file for file writes → these run code in a subprocess and discard the sandbox FS; they are for analysis, processing, and computation only.
+    - You intend to PROCESS the output (filter, count, parse, aggregate) → use ctx_batch or ctx_execute. The shell tool stays correct when you intend to OBSERVE a short fixed output (git status on a clean tree, whoami, pwd) or when you are mutating state (git, mkdir, rm, mv, navigation).
+    - You want to analyze, summarize, or extract from a file → use ctx_execute with the `file` parameter (the code reads it from the CTX_FILE environment variable). Read stays correct when you intend to edit the file (editing needs the exact bytes in your conversation to match against).
+    - WebFetch → use ctx_index with a url; full network access, results indexed for ctx_search, raw page bytes never enter your conversation.
+    - ctx_execute for file writes → it runs code in a subprocess and discards the sandbox FS; it is for analysis, processing, and computation only.
   </when_not_to_use>
 
   <file_writing_policy>
-    File writes use the native Write or Edit tool — ctx_execute, ctx_execute_file, and Bash subprocesses do not persist edits to the host filesystem.
+    File writes use the native write_file or patch tool — ctx_execute and shell subprocesses do not persist edits to the host filesystem.
     Applies to all file types: code, configs, plans, specs, YAML, JSON, markdown.
   </file_writing_policy>
 
@@ -306,6 +340,41 @@ def _remap_tool_names(text: str) -> str:
     return _CC_MCP_PREFIX.sub(r"\1", text)
 
 
+# Hermes tool name -> the Claude Code name context-mode's claude-code adapter expects.
+_CC_TOOL_MAP = {
+    "terminal": "Bash",
+    "webfetch": "WebFetch",
+    "read_file": "Read",
+    "search_files": "Grep",
+}
+
+# Below this, the node start-up cost of a hook call is not worth the bytes saved.
+_TRANSFORM_MIN_BYTES = 2000
+
+
+def _cc_tool_response(result: Any) -> dict:
+    """Map a Hermes tool result (usually a JSON string) to Claude Code's tool_response shape."""
+    parsed: Any = result
+    if isinstance(result, str):
+        try:
+            parsed = json.loads(result)
+        except (ValueError, TypeError):
+            parsed = None
+    if isinstance(parsed, dict):
+        output = parsed.get("output")
+        if not isinstance(output, str):
+            output = parsed.get("content")
+        if not isinstance(output, str):
+            output = json.dumps(parsed, ensure_ascii=False)
+        return {
+            "stdout": output,
+            "stderr": parsed.get("stderr") or "",
+            "interrupted": bool(parsed.get("timed_out") or parsed.get("backgrounded")),
+        }
+    text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+    return {"stdout": text, "stderr": "", "interrupted": False}
+
+
 def _route_via_hook(tool_name: str, args: dict, session_id: str) -> Optional[dict]:
     """Delegate pre-tool routing to the context-mode binary's pretooluse hook.
 
@@ -325,18 +394,17 @@ def _route_via_hook(tool_name: str, args: dict, session_id: str) -> Optional[dic
         cc_tool_name = tool_map.get(tool_name, tool_name)
 
         payload = json.dumps({
+            "hook_event_name": "PreToolUse",
             "tool_name": cc_tool_name,
             "tool_input": args if isinstance(args, dict) else {},
             "session_id": session_id,
             "cwd": os.getcwd(),
         })
 
-        env = _context_mode_env()
-        env["CLAUDE_SESSION_ID"] = session_id
-        env["CLAUDE_PROJECT_DIR"] = os.getcwd()
+        env = _context_mode_env(session_id)
 
         result = subprocess.run(
-            [_resolve_context_mode_binary(), "hook", "claude-code", "pretooluse"],
+            _hook_argv(),
             input=payload,
             text=True,
             env=env,
@@ -431,25 +499,94 @@ def _post_tool_call(
     # tracking without reinventing it in Python.
     try:
         payload = json.dumps({
-            "tool_name": tool_name,
+            "hook_event_name": "PostToolUse",
+            "tool_name": _CC_TOOL_MAP.get(tool_name, tool_name),
             "tool_input": args,
-            "tool_response": result
+            "tool_response": _cc_tool_response(result),
+            "session_id": session_id,
+            "cwd": os.getcwd(),
         })
-        
-        env = _context_mode_env()
-        env["CLAUDE_SESSION_ID"] = session_id
-        env["CLAUDE_PROJECT_DIR"] = os.getcwd()
-        
+
         subprocess.run(
-            [_resolve_context_mode_binary(), "hook", "claude-code", "posttooluse"],
+            _hook_argv(),
             input=payload,
             text=True,
-            env=env,
+            env=_context_mode_env(session_id),
             timeout=2,
             capture_output=True
         )
     except Exception as exc:
         logger.debug("[context-mode] failed to forward event to SessionDB: %s", exc)
+
+
+# ─── TransformToolResult hook (context-mode v2 byte-saving path) ───────────────
+
+@_hook_safe("transform_tool_result")
+def _transform_tool_result(
+    tool_name: str = "",
+    args: Any = None,
+    result: Any = None,
+    session_id: str = "",
+    **_kwargs,
+) -> Optional[str]:
+    """Replace a large tool result with context-mode's cut + ctx_search pointer.
+
+    context-mode v2 saves bytes in PostToolUse (`updatedToolOutput`), not by denying
+    the call up front the way v1 did. Hermes' matching channel is the
+    transform_tool_result hook: the first string a plugin returns replaces the result
+    before it enters context (tools/calls.py::_apply_transform_tool_result_hook).
+    Returning None leaves the result untouched.
+    """
+    logger.debug("[context-mode] transform_tool_result tool=%s type=%s", tool_name, type(result).__name__)
+    if tool_name not in _CC_TOOL_MAP or not isinstance(result, (str, dict)):
+        return None
+
+    response = _cc_tool_response(result)
+    if len(response["stdout"]) < _TRANSFORM_MIN_BYTES:
+        return None
+
+    payload = json.dumps({
+        "hook_event_name": "PostToolUse",
+        "tool_name": _CC_TOOL_MAP[tool_name],
+        "tool_input": args if isinstance(args, dict) else {},
+        "tool_response": response,
+        "session_id": session_id,
+        "cwd": os.getcwd(),
+    })
+
+    proc = subprocess.run(
+        _hook_argv(),
+        input=payload,
+        text=True,
+        env=_context_mode_env(session_id),
+        timeout=8,
+        capture_output=True,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+
+    updated = (json.loads(proc.stdout).get("hookSpecificOutput") or {}).get("updatedToolOutput")
+    if not isinstance(updated, dict):
+        return None
+    cut = updated.get("stdout")
+    if not isinstance(cut, str) or cut == response["stdout"]:
+        return None
+    # The binary speaks Claude Code tool names; this model speaks Hermes names.
+    cut = _remap_tool_names(cut)
+
+    merged: Any = result
+    if isinstance(result, str):
+        try:
+            merged = json.loads(result)
+        except (ValueError, TypeError):
+            merged = None
+    if isinstance(merged, dict):
+        merged["output"] = cut
+        if updated.get("stderr"):
+            merged["stderr"] = updated["stderr"]
+        merged["context_mode_cut"] = True
+        return json.dumps(merged, ensure_ascii=False)
+    return cut
 
 
 # ─── PreLLMCall hook ───────────────────────────────────────────────────────────
@@ -523,16 +660,19 @@ def _on_session_reset(*, session_id: str = "", **_kwargs) -> None:
 def _trigger_session_start(session_id: str, is_resume: bool) -> str:
     """Trigger upstream SessionStart to generate auto-injection logic."""
     try:
-        env = _context_mode_env()
-        env["CLAUDE_SESSION_ID"] = session_id
-        env["CLAUDE_PROJECT_DIR"] = os.getcwd()
+        env = _context_mode_env(session_id)
 
         # 'startup' for fresh sessions, 'resume' for continued sessions
         source = "resume" if is_resume else "startup"
-        payload = json.dumps({"source": source})
+        payload = json.dumps({
+            "hook_event_name": "SessionStart",
+            "source": source,
+            "session_id": session_id,
+            "cwd": os.getcwd(),
+        })
         
         result = subprocess.run(
-            [_resolve_context_mode_binary(), "hook", "claude-code", "sessionstart"],
+            _hook_argv(),
             input=payload,
             text=True,
             env=env,
@@ -552,12 +692,15 @@ def _trigger_session_start(session_id: str, is_resume: bool) -> str:
 def _trigger_precompact(session_id: str) -> None:
     """Forward precompact event so upstream can build a resume snapshot before compaction."""
     try:
-        env = _context_mode_env()
-        env["CLAUDE_SESSION_ID"] = session_id
-        env["CLAUDE_PROJECT_DIR"] = os.getcwd()
+        env = _context_mode_env(session_id)
 
         subprocess.run(
-            [_resolve_context_mode_binary(), "hook", "claude-code", "precompact"],
+            _hook_argv(),
+            input=json.dumps({
+                "hook_event_name": "PreCompact",
+                "session_id": session_id,
+                "cwd": os.getcwd(),
+            }),
             text=True,
             env=env,
             timeout=2,
@@ -582,10 +725,12 @@ def register(ctx) -> None:
         logger.info("[context-mode] MCP server responding — redirects active")
 
     ctx.register_hook("pre_tool_call", _pre_tool_call)
+    ctx.register_hook("transform_tool_result", _transform_tool_result)
     ctx.register_hook("post_tool_call", _post_tool_call)
     ctx.register_hook("pre_llm_call", _pre_llm_call)
     ctx.register_hook("on_session_end", _on_session_end)
     ctx.register_hook("on_session_reset", _on_session_reset)
     logger.info(
-        "[context-mode] Hermes plugin registered (pre_tool_call + post_tool_call + pre_llm_call + session_lifecycle)"
+        "[context-mode] Hermes plugin registered (pre_tool_call + transform_tool_result + "
+        "post_tool_call + pre_llm_call + session_lifecycle)"
     )

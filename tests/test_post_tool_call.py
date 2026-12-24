@@ -36,12 +36,13 @@ def test_forwards_event_to_upstream(mock_binary_available):
             task_id="t1", session_id="test-sess", duration_ms=50
         )
         cmd = mock_run.call_args.args[0]
-        assert "posttooluse" in cmd
+        assert "hook --agent claude-code" in " ".join(cmd)
         import json
         payload = json.loads(mock_run.call_args.kwargs["input"])
-        assert payload["tool_name"] == "terminal"
+        assert payload["hook_event_name"] == "PostToolUse"
+        assert payload["tool_name"] == "Bash"  # Hermes name mapped to the Claude Code name
         assert payload["tool_input"] == {"command": "ls"}
-        assert payload["tool_response"] == "file1"
+        assert payload["tool_response"]["stdout"] == "file1"
 
 def test_posttool_fails_open(mock_binary_available):
     with patch("context_mode_hermes._check_context_mode", return_value=True), \

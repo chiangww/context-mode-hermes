@@ -17,7 +17,9 @@ def test_compact_triggers_precompact(mock_binary_available, mock_mcp_ready):
         )
         
         assert mock_run.called
-        assert "precompact" in " ".join(mock_run.call_args[0][0])
+        assert "hook --agent claude-code" in " ".join(mock_run.call_args[0][0])
+        import json
+        assert json.loads(mock_run.call_args.kwargs["input"])["hook_event_name"] == "PreCompact"
 
 def test_clear_triggers_precompact(mock_binary_available, mock_mcp_ready):
     with patch("context_mode_hermes._check_context_mode", return_value=True), \
@@ -33,7 +35,9 @@ def test_clear_triggers_precompact(mock_binary_available, mock_mcp_ready):
         )
         
         assert mock_run.called
-        assert "precompact" in " ".join(mock_run.call_args[0][0])
+        assert "hook --agent claude-code" in " ".join(mock_run.call_args[0][0])
+        import json
+        assert json.loads(mock_run.call_args.kwargs["input"])["hook_event_name"] == "PreCompact"
 
 def test_non_compact_does_not_trigger_precompact(mock_binary_available, mock_mcp_ready):
     with patch("context_mode_hermes._check_context_mode", return_value=True), \

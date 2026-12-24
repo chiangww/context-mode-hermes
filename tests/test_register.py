@@ -3,6 +3,7 @@ import context_mode_hermes
 
 EXPECTED_HOOKS = [
     "pre_tool_call",
+    "transform_tool_result",
     "post_tool_call",
     "pre_llm_call",
     "on_session_end",
@@ -10,7 +11,7 @@ EXPECTED_HOOKS = [
 ]
 
 def test_register_with_all_ready(fake_ctx, mock_binary_available, mock_mcp_ready):
-    """Verify all 5 expected hooks are registered when binary and MCP are ready."""
+    """Verify all 6 expected hooks are registered when binary and MCP are ready."""
     context_mode_hermes.register(fake_ctx)
 
     registered_hooks = [call.args[0] for call in fake_ctx.register_hook.call_args_list]
