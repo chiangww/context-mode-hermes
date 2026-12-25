@@ -1,0 +1,11 @@
+name: context-mode
+version: 1.4.0
+description: "Context Mode for Hermes Agent — keep large tool outputs out of the context window. Cuts tool results via context-mode v2 (PostToolUse), routes big work into ctx_execute sandboxes, and indexes everything for ctx_search."
+author: "chiangww"
+provides_hooks:
+  - pre_tool_call
+  - transform_tool_result
+  - post_tool_call
+  - pre_llm_call
+  - on_session_end
+  - on_session_reset
