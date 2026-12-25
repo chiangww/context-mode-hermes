@@ -107,6 +107,16 @@ def _check_context_mode() -> bool:
         return _ctx_available
 
     _ctx_available = _find_binary() is not None
+    if not _ctx_available:
+        # Every hook degrades to passthrough from here on. Without a line in the log this is
+        # indistinguishable from "context-mode is running fine, nothing large happened" — which
+        # is exactly how the Node-store path once silently stopped matching.
+        logger.warning(
+            "[context-mode] no context-mode binary found (PATH entry 'context-mode', or %s) — "
+            "context-mode stays inactive: no output cutting, no indexing. Reinstall it under "
+            "Hermes' own Node store (~/.hermes/tools/node-*/).",
+            ", ".join(_BINARY_CANDIDATES),
+        )
     return _ctx_available
 
 
@@ -532,6 +542,7 @@ def _post_tool_call(
     result: str,
     task_id: str,
     session_id: str = "",
+    tool_call_id: str = "",
     duration_ms: int = 0,
     **_kwargs,
 ) -> None:
@@ -576,13 +587,22 @@ def _post_tool_call(
             pass
 
     # ── Forward to upstream SessionDB ──
-    # By piping the tool result to context-mode's native posttooluse hook
-    # masquerading as 'claude-code', we inherit the full SQLite SessionDB 
-    # tracking without reinventing it in Python.
+    # Two measured facts decide whether this is worth a node spawn (~70 ms, flat in size):
+    #   * v2 ignores a PostToolUse body at or below its 4,096-char replace trigger, so a small
+    #     result buys an index entry nobody will ever cut or search back to.
+    #   * v2 does not deduplicate: every hook event becomes its own source (measured — identical
+    #     content and identical tool_use_id each add a source). transform_tool_result already
+    #     sends the same event for mapped tools, and it runs after this hook, so forwarding here
+    #     too would store every large terminal/read_file/web_extract body twice.
+    # Net: forward only large results from tools transform will not touch — their bodies stay
+    # searchable even though they are never cut.
+    if len(_cc_tool_response(result)["stdout"]) < _TRANSFORM_MIN_BYTES or tool_name in _CC_TOOL_MAP:
+        return
     try:
         payload = json.dumps({
             "hook_event_name": "PostToolUse",
             "tool_name": _CC_TOOL_MAP.get(tool_name, tool_name),
+            "tool_use_id": tool_call_id,
             "tool_input": args,
             "tool_response": _cc_tool_response(result),
             "session_id": session_id,
@@ -609,6 +629,7 @@ def _transform_tool_result(
     args: Any = None,
     result: Any = None,
     session_id: str = "",
+    tool_call_id: str = "",
     **_kwargs,
 ) -> Optional[str]:
     """Replace a large tool result with context-mode's cut + ctx_search pointer.
@@ -630,6 +651,7 @@ def _transform_tool_result(
     payload = json.dumps({
         "hook_event_name": "PostToolUse",
         "tool_name": _CC_TOOL_MAP[tool_name],
+        "tool_use_id": tool_call_id,
         "tool_input": args if isinstance(args, dict) else {},
         "tool_response": response,
         "session_id": session_id,
