@@ -68,3 +68,20 @@ def test_normal_message_returns_none(mock_binary_available, mock_mcp_ready):
             is_first_turn=False, model="test", platform="test"
         )
         assert result is None
+
+
+def test_upstream_session_start_text_is_renamed_for_hermes(mock_binary_available, mock_mcp_ready, tmp_path):
+    """Upstream says `mcp__plugin_context-mode_context-mode__ctx_resume`; that MCP prefix is a
+    Claude Code artifact and does not exist under Hermes, so the injected text must name the tool
+    bare and let the host's own prefix apply."""
+    upstream = ("This session may have run before. Call "
+                "mcp__plugin_context-mode_context-mode__ctx_resume({}) first.")
+    with patch("context_mode_hermes._check_context_mode", return_value=True), \
+         patch("context_mode_hermes._trigger_session_start", return_value=upstream), \
+         patch("context_mode_hermes._marker_path", return_value=str(tmp_path / "inj.txt")), \
+         patch("context_mode_hermes._write_marker"):
+        result = context_mode_hermes._pre_llm_call(
+            session_id="fresh-1", user_message="hi", is_first_turn=True, model="m", platform="cli",
+        )
+    assert result and "ctx_resume" in result["context"]
+    assert "mcp__plugin_context-mode" not in result["context"]

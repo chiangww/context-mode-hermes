@@ -735,8 +735,11 @@ def _pre_llm_call(
         # Read upstream SessionDB routing instructions and auto-memory
         upstream_context = _trigger_session_start(session_id, is_resume)
         
-        # If upstream failed or returned empty, fallback to the baked-in block
-        block = upstream_context if upstream_context else ROUTING_BLOCK
+        # If upstream failed or returned empty, fallback to the baked-in block.
+        # Upstream's SessionStart text names its own MCP tools as Claude Code does them
+        # (mcp__plugin_context-mode_context-mode__ctx_resume); under Hermes that prefix does not
+        # exist, so hand the model the bare tool name and let its own MCP prefix apply.
+        block = _remap_tool_names(upstream_context) if upstream_context else ROUTING_BLOCK
         
         _write_marker(marker, "1")
         return {"context": block}
