@@ -133,6 +133,39 @@ def test_fallback_only_rewrites_a_bare_node_call():
     assert context_mode_hermes._fix_fallback_node(text) == text
 
 
+def test_string_shaped_updated_tool_output_is_accepted():
+    """v2 replies to Bash with {stdout, stderr}, but to WebFetch/Read with a bare string."""
+    reply = type("R", (), {})()
+    reply.returncode = 0
+    reply.stdout = json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                                      "updatedToolOutput": "Cut, 8000 B. Call ctx_search(...)"}})
+    with patch("context_mode_hermes._resolve_context_mode_binary", return_value="/fake/context-mode"), \
+         patch("subprocess.run", return_value=reply):
+        out = context_mode_hermes._transform_tool_result(
+            tool_name="read_file", args={"path": "big.txt"}, result=json.dumps({"output": BIG}), session_id="s1",
+        )
+        parsed = json.loads(out)
+        assert parsed["output"] == "Cut, 8000 B. Call ctx_search(...)"
+        assert parsed["context_mode_cut"] is True
+
+
+def test_web_extract_result_is_cut():
+    """Hermes registers the page-fetch tool as `web_extract`; it must reach the hook as WebFetch."""
+    page = {"results": [{"url": "https://news.ycombinator.com", "title": "Hacker News",
+                         "content": BIG, "error": None}]}
+    with patch("context_mode_hermes._resolve_context_mode_binary", return_value="/fake/context-mode"), \
+         patch("subprocess.run", return_value=_hook_reply("Cut, 30000 B.")) as mock_run:
+        out = context_mode_hermes._transform_tool_result(
+            tool_name="web_extract", args={"urls": ["https://news.ycombinator.com"]},
+            result=json.dumps(page), session_id="s1",
+        )
+        assert out is not None and json.loads(out)["context_mode_cut"] is True
+        payload = json.loads(mock_run.call_args.kwargs["input"])
+        assert payload["tool_name"] == "WebFetch"
+        # the page body reaches the hook intact (as the JSON-wrapped Hermes result)
+        assert json.loads(payload["tool_response"]["stdout"])["results"][0]["content"] == BIG
+
+
 def test_cut_reaches_the_model_with_a_runnable_fallback(tmp_path):
     prefix, script = _fake_prefix(tmp_path)
     raw_cut = (

@@ -371,6 +371,9 @@ def _fix_fallback_node(text: str) -> str:
 _CC_TOOL_MAP = {
     "terminal": "Bash",
     "webfetch": "WebFetch",
+    # Hermes registers the page-fetch tool as web_extract (tools/web_tools.py:579) and passes the
+    # registered name to transform_tool_result verbatim (tools/calls.py:388) — no translation.
+    "web_extract": "WebFetch",
     "read_file": "Read",
     "search_files": "Grep",
 }
@@ -593,9 +596,13 @@ def _transform_tool_result(
         return None
 
     updated = (json.loads(proc.stdout).get("hookSpecificOutput") or {}).get("updatedToolOutput")
-    if not isinstance(updated, dict):
+    # v2 answers Bash with {interrupted, stdout, stderr} but WebFetch/Read with a bare string.
+    if isinstance(updated, str):
+        cut, cut_stderr = updated, None
+    elif isinstance(updated, dict):
+        cut, cut_stderr = updated.get("stdout"), updated.get("stderr")
+    else:
         return None
-    cut = updated.get("stdout")
     if not isinstance(cut, str) or cut == response["stdout"]:
         return None
     # The binary speaks Claude Code tool names; this model speaks Hermes names.
@@ -609,8 +616,8 @@ def _transform_tool_result(
             merged = None
     if isinstance(merged, dict):
         merged["output"] = cut
-        if updated.get("stderr"):
-            merged["stderr"] = updated["stderr"]
+        if cut_stderr:
+            merged["stderr"] = cut_stderr
         merged["context_mode_cut"] = True
         return json.dumps(merged, ensure_ascii=False)
     return cut
