@@ -202,3 +202,87 @@ def test_cut_reaches_the_model_with_a_runnable_fallback(tmp_path):
     assert f"'{prefix / 'bin' / 'node'}' '{script}'" in output
     assert "ctx_search(" in output and "mcp__plugin_context-mode" not in output
 
+
+def test_search_files_matches_text_is_cut_and_counts_kept():
+    """search_files' body is `matches_text` (tools/builtin/files/models.py:161): replace it,
+    keep the counters and the format header the model needs to interpret the pointer."""
+    rows = []
+    for i in range(60):
+        rows.append(f"src/mod_{i}.py")
+        rows.append(f"  {i * 7}: x = compute(" + "a" * 120 + ")")
+    body = "\n".join(rows)
+    result = json.dumps({
+        "total_count": 60,
+        "matches_format": "path-grouped: each file path on its own line, followed by "
+                          "indented '<line>: <content>' rows for matches in that file",
+        "matches_text": body,
+    }, ensure_ascii=False)
+    with patch("context_mode_hermes._resolve_context_mode_binary", return_value="/fake/context-mode"), \
+         patch("subprocess.run", return_value=_hook_reply("Cut, 12000 B. Call ctx_search(...)")) as mock_run:
+        out = context_mode_hermes._transform_tool_result(
+            tool_name="search_files", args={"pattern": "compute\\("}, result=result, session_id="s1",
+        )
+        assert "compute(" not in out  # match rows gone
+        kept = json.loads(out)
+        assert kept["matches_text"].startswith("Cut, 12000 B.")
+        assert kept["total_count"] == 60 and kept["matches_format"].startswith("path-grouped")
+        # the hook sees the match block itself, not the JSON wrapper around it
+        assert json.loads(mock_run.call_args.kwargs["input"])["tool_response"]["stdout"] == body
+
+
+def test_search_files_match_array_is_compacted_not_duplicated():
+    """The programmatic shape (execute_code calls) carries `matches[]` rows instead:
+    the cut replaces them, and no row survives verbatim."""
+    matches = [{"path": f"src/mod_{i}.py", "line": i * 7, "content": "x = compute(" + "b" * 300 + ")"}
+               for i in range(60)]
+    result = json.dumps({"total_count": 60, "matches": matches}, ensure_ascii=False)
+    with patch("context_mode_hermes._resolve_context_mode_binary", return_value="/fake/context-mode"), \
+         patch("subprocess.run", return_value=_hook_reply("Cut, 22000 B. Call ctx_search(...)")):
+        out = context_mode_hermes._transform_tool_result(
+            tool_name="search_files", args={"pattern": "compute\\("}, result=result, session_id="s1",
+        )
+        assert "bbbb" not in out
+        kept = json.loads(out)
+        assert kept["total_count"] == 60
+        assert kept["output"].startswith("Cut, 22000 B.")
+
+
+def test_multi_page_web_extract_drops_every_page():
+    """web_extract with several urls: no page body may survive the cut."""
+    pages = {"results": [
+        {"url": f"https://example.com/{i}", "title": f"Page {i}", "content": "p" * 4000, "error": None}
+        for i in range(3)]}
+    with patch("context_mode_hermes._resolve_context_mode_binary", return_value="/fake/context-mode"), \
+         patch("subprocess.run", return_value=_hook_reply("Cut, 12000 B. Call ctx_search(...)")):
+        out = context_mode_hermes._transform_tool_result(
+            tool_name="web_extract", args={"urls": ["a", "b", "c"]},
+            result=json.dumps(pages), session_id="s1",
+        )
+        assert "pppp" not in out
+        kept = json.loads(out)
+        assert [r["url"] for r in kept["results"]] == [f"https://example.com/{i}" for i in range(3)]
+
+
+def test_execute_code_is_cut_like_terminal():
+    """execute_code returns terminal's shape, so it must be routed and written back the same way."""
+    with patch("context_mode_hermes._resolve_context_mode_binary", return_value="/fake/context-mode"), \
+         patch("subprocess.run", return_value=_hook_reply("Cut, 20000 B. Call ctx_search(...)")) as mock_run:
+        out = context_mode_hermes._transform_tool_result(
+            tool_name="execute_code", args={"code": "print('x'*9000)"},
+            result=json.dumps({"output": BIG}), session_id="s1",
+        )
+        assert json.loads(mock_run.call_args.kwargs["input"])["tool_name"] == "Bash"
+        kept = json.loads(out)
+        assert BIG not in out and kept["output"].startswith("Cut, 20000 B.")
+
+
+def test_body_below_the_real_v2_floor_never_reaches_node():
+    """v2 returns bodies of 4,096 B or less untouched — spawning node for those only costs time."""
+    body = json.dumps({"output": "line\n" * 700})  # ~4,200 chars of JSON, body under the floor
+    assert len(json.loads(body)["output"]) < context_mode_hermes._TRANSFORM_MIN_BYTES
+    with patch("subprocess.run") as mock_run:
+        out = context_mode_hermes._transform_tool_result(
+            tool_name="terminal", args={"command": "seq 1 700"}, result=body, session_id="s1",
+        )
+        assert out is None and not mock_run.called
+

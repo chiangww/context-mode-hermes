@@ -376,10 +376,15 @@ _CC_TOOL_MAP = {
     "web_extract": "WebFetch",
     "read_file": "Read",
     "search_files": "Grep",
+    # execute_code answers with the same {"output": ...} shape as terminal
+    # (tools/code_execution_tool.py:966) and is a top producer of large bodies.
+    "execute_code": "Bash",
 }
 
-# Below this, the node start-up cost of a hook call is not worth the bytes saved.
-_TRANSFORM_MIN_BYTES = 2000
+# v2 only cuts a body strictly above 4,096 B — measured against the real binary: 4,096 B is
+# returned untouched, 4,097 B comes back cut, for Bash/Read/Grep/WebFetch alike. Spawning node
+# below that costs ~0.09 s and saves nothing, so the floor sits exactly at its floor.
+_TRANSFORM_MIN_BYTES = 4097
 
 
 def _result_text_key(parsed: Any) -> Optional[str]:
@@ -390,7 +395,10 @@ def _result_text_key(parsed: Any) -> Optional[str]:
     """
     if not isinstance(parsed, dict):
         return None
-    for key in ("output", "content"):
+    # Verified carriers: terminal/execute_code `output` (tools/terminal_tool.py),
+    # read_file `content` (tools/builtin/files/tool.py:1598), search_files `matches_text`
+    # (tools/builtin/files/models.py:161 — the path-grouped block the model actually reads).
+    for key in ("output", "content", "matches_text"):
         if isinstance(parsed.get(key), str):
             return key
     return None
@@ -436,6 +444,8 @@ def _cc_tool_response(result: Any) -> dict:
         output = parsed.get("output")
         if not isinstance(output, str):
             output = parsed.get("content")
+        if not isinstance(output, str):
+            output = parsed.get("matches_text")
         if not isinstance(output, str):
             output = json.dumps(parsed, ensure_ascii=False)
         return {
