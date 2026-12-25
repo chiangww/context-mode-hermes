@@ -382,6 +382,48 @@ _CC_TOOL_MAP = {
 _TRANSFORM_MIN_BYTES = 2000
 
 
+def _result_text_key(parsed: Any) -> Optional[str]:
+    """Which key of a Hermes tool result carries the body context-mode would cut.
+
+    Writing the cut back must target that same key: adding an `output` key next to an
+    untouched `content`/`results` leaves the original bytes in context and saves nothing.
+    """
+    if not isinstance(parsed, dict):
+        return None
+    for key in ("output", "content"):
+        if isinstance(parsed.get(key), str):
+            return key
+    return None
+
+
+def _compact_result(merged: dict, cut: str) -> dict:
+    """Result shape with no single text field (web_extract's `results[]`, search_files'
+    `matches`): keep the pointer plus small metadata, drop the bulky fields it replaces."""
+    out: dict[str, Any] = {"output": cut}
+    for key, value in merged.items():
+        if key in ("output", "content"):
+            continue
+        if value is None or isinstance(value, (bool, int, float)):
+            out[key] = value
+        elif isinstance(value, str):
+            if len(value) < 200:
+                out[key] = value
+        elif isinstance(value, dict):
+            if len(json.dumps(value, ensure_ascii=False)) < 200:
+                out[key] = value
+        elif isinstance(value, (list, tuple)):
+            keep = []
+            for item in list(value)[:10]:
+                if isinstance(item, dict):
+                    keep.append({k: v for k, v in item.items()
+                                 if v is None or isinstance(v, (bool, int, float))
+                                 or (isinstance(v, str) and len(v) < 200)})
+                elif isinstance(item, str) and len(item) < 200:
+                    keep.append(item)
+            out[key] = keep
+    return out
+
+
 def _cc_tool_response(result: Any) -> dict:
     """Map a Hermes tool result (usually a JSON string) to Claude Code's tool_response shape."""
     parsed: Any = result
@@ -615,7 +657,11 @@ def _transform_tool_result(
         except (ValueError, TypeError):
             merged = None
     if isinstance(merged, dict):
-        merged["output"] = cut
+        key = _result_text_key(merged)
+        if key:
+            merged[key] = cut
+        else:
+            merged = _compact_result(merged, cut)
         if cut_stderr:
             merged["stderr"] = cut_stderr
         merged["context_mode_cut"] = True

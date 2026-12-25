@@ -164,6 +164,26 @@ def test_web_extract_result_is_cut():
         assert payload["tool_name"] == "WebFetch"
         # the page body reaches the hook intact (as the JSON-wrapped Hermes result)
         assert json.loads(payload["tool_response"]["stdout"])["results"][0]["content"] == BIG
+        # ...and it must be GONE from what goes back to the model, or nothing is saved
+        assert BIG not in out
+        kept = json.loads(out)
+        assert kept["output"].startswith("Cut, 30000 B.")
+        assert kept["results"][0]["url"] == "https://news.ycombinator.com"  # small metadata survives
+
+
+def test_read_file_cut_replaces_the_content_key():
+    """read_file carries its body under `content`; the cut has to land there, not beside it."""
+    with patch("context_mode_hermes._resolve_context_mode_binary", return_value="/fake/context-mode"), \
+         patch("subprocess.run", return_value=_hook_reply("Cut, 9000 B. Call ctx_search(...)")):
+        out = context_mode_hermes._transform_tool_result(
+            tool_name="read_file", args={"path": "big.log"},
+            result=json.dumps({"content": BIG, "total_lines": 4000}), session_id="s1",
+        )
+        assert BIG not in out
+        kept = json.loads(out)
+        assert kept["content"].startswith("Cut, 9000 B.")
+        assert kept["total_lines"] == 4000
+        assert "output" not in kept
 
 
 def test_cut_reaches_the_model_with_a_runnable_fallback(tmp_path):
